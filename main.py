@@ -175,7 +175,8 @@ def main():
                     print("Modo escucha activado")
 
         elif estado == EstadoSistema.ESCUCHANDO_VOZ:
-            correcta = escuchar_y_validar(cf.PALABRA_CLAVE_VOZ)
+            # correcta = escuchar_y_validar(cf.PALABRA_CLAVE_VOZ)
+            correcta = escuchar_y_validar()
 
             if correcta:
                 print("Comando de voz correcto")
