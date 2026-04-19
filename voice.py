@@ -1,28 +1,74 @@
 # voice.py
 try:
-    import speech_recognition as sr
+    import sounddevice as sd
+    import numpy as np
 except ImportError:
-    sr = None
+    sd = None
+    np = None
 
 
-def escuchar_y_validar(keyword):
-    if sr is None:
-        print("speech_recognition no está instalado.")
+def escuchar_y_validar(
+    duracion=3,
+    frecuencia_muestreo=44100,
+    umbral=0.12,
+    separacion_min=0.15,
+    separacion_max=1.0,
+    ventana_silencio=0.12
+):
+    """
+    Detecta un patrón de 2 sonidos fuertes (por ejemplo, 2 palmadas)
+    separados por un intervalo válido.
+
+    Devuelve True si detecta el patrón, False si no.
+    """
+
+    if sd is None or np is None:
+        print("Faltan librerías: sounddevice y/o numpy.")
         return False
 
-    recognizer = sr.Recognizer()
-
     try:
-        with sr.Microphone() as source:
-            print("Escuchando...")
-            recognizer.adjust_for_ambient_noise(source, duration=0.5)
-            audio = recognizer.listen(source, timeout=4, phrase_time_limit=4)
+        print("Escuchando patrón de sonido...")
+        audio = sd.rec(
+            int(duracion * frecuencia_muestreo),
+            samplerate=frecuencia_muestreo,
+            channels=1,
+            dtype="float32"
+        )
+        sd.wait()
 
-        texto = recognizer.recognize_google(audio, language="es-ES").lower()
-        print(f"Texto reconocido: {texto}")
+        audio = audio.flatten()
+        amplitud = np.abs(audio)
 
-        return keyword.lower() in texto
+        eventos = []
+        en_pico = False
+        ultimo_fin = -1e9
+
+        for i, valor in enumerate(amplitud):
+            t = i / frecuencia_muestreo
+
+            if valor >= umbral and not en_pico:
+                # evitar contar muchas veces el mismo golpe
+                if t - ultimo_fin >= ventana_silencio:
+                    eventos.append(t)
+                    en_pico = True
+
+            elif valor < umbral and en_pico:
+                en_pico = False
+                ultimo_fin = t
+
+        print(f"Picos detectados: {eventos}")
+
+        if len(eventos) < 2:
+            return False
+
+        # comprobar si dos picos consecutivos forman el patrón válido
+        for i in range(len(eventos) - 1):
+            dt = eventos[i + 1] - eventos[i]
+            if separacion_min <= dt <= separacion_max:
+                return True
+
+        return False
 
     except Exception as e:
-        print(f"Error en reconocimiento de voz: {e}")
+        print(f"Error detectando patrón de sonido: {e}")
         return False
