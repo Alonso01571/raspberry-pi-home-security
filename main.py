@@ -1,225 +1,231 @@
-# main.py
-from time import time, sleep
+from time import sleep, time
+from gpiozero import MCP3008, LED, PWMOutputDevice
 
-import config as cf
-from system_state import EstadoSistema
+from puerta import abrir, cerrar
+from contraseña import comprobar_contrasena
+from seguridad import ventana_activa, registrar_fallo, sistema_bloqueado, reiniciar_fallos, parpadear_led
+from palmadas import detectar_dos_palmadas
 
-from hardware import crear_hardware
-from auth import (
-    crear_estado_auth,
-    resetear_password,
-    anadir_digito,
-    password_completa,
-    comprobar_password,
-    registrar_fallo,
-    debe_activar_alarma,
-    resetear_fallos
-)
-from alarma import activar_alarma, desactivar_alarma
-from lighting import actualizar_luz_panel
-from voice import escuchar_y_validar
-from door_control import crear_servo, abrir_puerta, cerrar_puerta
+fsr_linea = MCP3008(channel=0)
+fsr_punto = MCP3008(channel=1)
+ldr = MCP3008(channel=2)
+ir_puerta = MCP3008(channel=3)
+ir_presencia = MCP3008(channel=4)
+fsr_microfono = MCP3008(channel=5)
+microfono = MCP3008(channel=6)
 
+led_permiso = LED(26)
+led_luz = LED(20)
+buzzer = PWMOutputDevice(15, frequency=1000)
 
-# =========================
-# FUNCIONES AUXILIARES
-# =========================
+UMBRAL_FSR_VOLTIOS = 1.5
+UMBRAL_FSR_MIC_VOLTIOS = 1.5
+UMBRAL_IR_PRESENCIA = 1.5
+UMBRAL_IR_PUERTA = 1.7
+UMBRAL_LDR_NOCHE = 1.0
+UMBRAL_MIC_VOLTIOS = 1.8
 
-def presencia_detectada(hw):
-    return hw["ir_presencia"].is_pressed
+CODIGO_CORRECTO = ".-.-"
+TIEMPO_LIMITE = 8
+TIEMPO_PUERTA_ABIERTA = 5
+MAX_FALLOS = 3
+TIEMPO_BLOQUEO = 10
+TIEMPO_PALMADAS = 10
 
-
-def puerta_abierta_fisicamente(hw):
-    return hw["ir_puerta"].is_pressed
-
-
-def voz_activada(hw):
-    return hw["fsr_voz"].value >= cf.UMBRAL_FSR
-
-
-def obtener_tecla_nueva(hw, estados_previos):
-    for tecla, sensor in hw["keypad"].items():
-        pulsado = sensor.value >= cf.UMBRAL_FSR
-
-        if pulsado and not estados_previos[tecla]:
-            estados_previos[tecla] = True
-            return tecla
-
-        if not pulsado:
-            estados_previos[tecla] = False
-
-    return None
+buffer = ""
+fallos = 0
+tiempo_limite = None
+tiempo_apertura = None
+tiempo_bloqueo = None
+acceso_autorizado = False
+alarma_activa = False
 
 
-def encender_led_verde(hw):
-    hw["led_rojo"].off()
-    hw["led_verde"].on()
+def presencia_detectada():
+    return ir_presencia.value * 3.3 >= UMBRAL_IR_PRESENCIA
 
 
-def encender_led_rojo(hw):
-    hw["led_verde"].off()
-    hw["led_rojo"].on()
+def puerta_abierta():
+    return ir_puerta.value * 3.3 <= UMBRAL_IR_PUERTA
 
 
-def apagar_leds(hw):
-    hw["led_verde"].off()
-    hw["led_rojo"].off()
+def es_de_noche():
+    return ldr.value * 3.3 <= UMBRAL_LDR_NOCHE
 
 
-# =========================
-# PROGRAMA PRINCIPAL
-# =========================
+def actualizar_luz_noche():
+    if es_de_noche():
+        led_luz.on()
+    else:
+        led_luz.off()
 
-def main():
-    hw = crear_hardware()
-    servo = crear_servo(cf.GPIO_SERVO, cf.SERVO_MIN_ANGLE, cf.SERVO_MAX_ANGLE)
 
-    auth_state = crear_estado_auth()
+def activar_buzzer():
+    buzzer.value = 0.5
 
-    estados_previos_teclado = {
-        tecla: False for tecla in cf.FSR_CANALES
-    }
 
-    estado = EstadoSistema.ESPERANDO_USUARIO
+def apagar_buzzer():
+    buzzer.value = 0
 
-    tiempo_apertura = None
-    tiempo_led = None
 
-    cerrar_puerta(servo, cf.SERVO_ANGULO_CERRADO)
+def fsr_microfono_pulsado():
+    return fsr_microfono.value * 3.3 >= UMBRAL_FSR_MIC_VOLTIOS
 
-    while True:
-        # -------------------------
-        # LUZ AUTOMÁTICA DEL PANEL
-        # -------------------------
-        actualizar_luz_panel(hw, cf.UMBRAL_LDR_NOCHE)
 
-        # -------------------------
-        # APAGAR LEDS SI TOCA
-        # -------------------------
-        if tiempo_led is not None:
-            if time() - tiempo_led >= cf.TIEMPO_LED_SEG:
-                apagar_leds(hw)
-                tiempo_led = None
+cerrar()
+sleep(1)
 
-        # -------------------------
-        # CERRAR PUERTA SI TOCA
-        # -------------------------
-        if tiempo_apertura is not None:
-            if time() - tiempo_apertura >= cf.TIEMPO_PUERTA_ABIERTA_SEG:
-                cerrar_puerta(servo, cf.SERVO_ANGULO_CERRADO)
-                tiempo_apertura = None
-                print("Puerta cerrada automáticamente")
+while True:
+    ahora = time()
 
-                if estado == EstadoSistema.ACCESO_CONCEDIDO:
-                    estado = EstadoSistema.ESPERANDO_USUARIO
+    print(
+        f"FSR linea: {fsr_linea.value * 3.3:.2f} V | "
+        f"FSR punto: {fsr_punto.value * 3.3:.2f} V | "
+        f"LDR: {ldr.value * 3.3:.2f} V | "
+        f"IR puerta: {ir_puerta.value * 3.3:.2f} V | "
+        f"IR presencia: {ir_presencia.value * 3.3:.2f} V | "
+        f"FSR mic: {fsr_microfono.value * 3.3:.2f} V | "
+        f"MIC: {microfono.value * 3.3:.2f} V"
+    )
 
-        # -------------------------
-        # APERTURA NO AUTORIZADA
-        # -------------------------
-        if puerta_abierta_fisicamente(hw) and estado != EstadoSistema.ACCESO_CONCEDIDO:
-            print("Apertura no autorizada detectada")
-            estado = EstadoSistema.ALARMA
-            activar_alarma(hw)
+    actualizar_luz_noche()
 
-        # -------------------------
-        # MÁQUINA DE ESTADOS
-        # -------------------------
-        if estado == EstadoSistema.ESPERANDO_USUARIO:
-            if presencia_detectada(hw):
-                estado = EstadoSistema.PANEL_ACTIVO
-                print("Usuario detectado, panel activado")
+    # -------------------------
+    # DESBLOQUEO AUTOMÁTICO
+    # -------------------------
+    if tiempo_bloqueo is not None and ahora >= tiempo_bloqueo:
+        print("Sistema desbloqueado")
+        fallos = reiniciar_fallos()
+        tiempo_bloqueo = None
+        buffer = ""
+        alarma_activa = False
 
-        elif estado == EstadoSistema.PANEL_ACTIVO:
-            if not presencia_detectada(hw):
-                resetear_password(auth_state)
-                estado = EstadoSistema.ESPERANDO_USUARIO
-                print("Usuario ausente, sistema en espera")
+    # -------------------------
+    # ALARMA POR APERTURA NO AUTORIZADA DE NOCHE
+    # -------------------------
+    if es_de_noche() and puerta_abierta() and not acceso_autorizado:
+        print("Apertura no autorizada detectada de noche")
+        alarma_activa = True
 
-            else:
-                # -------- Teclado FSR --------
-                tecla = obtener_tecla_nueva(hw, estados_previos_teclado)
+    # -------------------------
+    # SISTEMA BLOQUEADO
+    # -------------------------
+    if sistema_bloqueado(tiempo_bloqueo, ahora):
+        led_permiso.off()
+        alarma_activa = True
 
-                if tecla is not None:
-                    print(f"Tecla detectada: {tecla}")
-                    anadir_digito(auth_state, tecla)
+        if alarma_activa:
+            activar_buzzer()
+        else:
+            apagar_buzzer()
 
-                    if password_completa(auth_state, cf.LONGITUD_PASSWORD):
-                        if comprobar_password(auth_state, cf.PASSWORD):
-                            print("Contraseña correcta")
-                            encender_led_verde(hw)
-                            tiempo_led = time()
+        sleep(0.05)
+        continue
 
-                            abrir_puerta(servo, cf.SERVO_ANGULO_ABIERTO)
-                            tiempo_apertura = time()
+    # -------------------------
+    # DETECCIÓN DE PRESENCIA
+    # -------------------------
+    if presencia_detectada():
+        tiempo_limite = ahora + TIEMPO_LIMITE
 
-                            resetear_fallos(auth_state)
-                            estado = EstadoSistema.ACCESO_CONCEDIDO
+    # -------------------------
+    # FIN DE LA VENTANA
+    # -------------------------
+    if tiempo_limite is not None and ahora > tiempo_limite:
+        buffer = ""
+        fallos = reiniciar_fallos()
+        tiempo_limite = None
+        led_permiso.off()
 
-                        else:
-                            print("Contraseña incorrecta")
-                            encender_led_rojo(hw)
-                            tiempo_led = time()
+    # -------------------------
+    # VENTANA ACTIVA
+    # -------------------------
+    if ventana_activa(tiempo_limite, ahora):
+        led_permiso.on()
 
-                            registrar_fallo(auth_state)
+        # -------- Modo palmadas --------
+        if fsr_microfono_pulsado():
+            print("Modo palmadas activado: tienes 10 segundos para aplaudir")
 
-                            if debe_activar_alarma(auth_state, cf.MAX_FALLOS, cf.VENTANA_FALLOS_SEG):
-                                print("Demasiados fallos, alarma activada")
-                                activar_alarma(hw)
-                                estado = EstadoSistema.ALARMA
-                            else:
-                                estado = EstadoSistema.ACCESO_DENEGADO
+            while fsr_microfono.value * 3.3 >= UMBRAL_FSR_MIC_VOLTIOS:
+                pass
 
-                # -------- Activación por voz --------
-                elif voz_activada(hw):
-                    estado = EstadoSistema.ESCUCHANDO_VOZ
-                    print("Modo escucha activado")
+            if detectar_dos_palmadas(
+                microfono,
+                UMBRAL_MIC_VOLTIOS,
+                TIEMPO_PALMADAS
+            ):
+                print("Dos palmadas detectadas, abriendo puerta")
+                fallos = reiniciar_fallos()
+                alarma_activa = False
+                acceso_autorizado = True
 
-        elif estado == EstadoSistema.ESCUCHANDO_VOZ:
-            # correcta = escuchar_y_validar(cf.PALABRA_CLAVE_VOZ)
-            correcta = escuchar_y_validar()
-
-            if correcta:
-                print("Comando de voz correcto")
-                encender_led_verde(hw)
-                tiempo_led = time()
-
-                abrir_puerta(servo, cf.SERVO_ANGULO_ABIERTO)
+                abrir()
                 tiempo_apertura = time()
 
-                resetear_fallos(auth_state)
-                estado = EstadoSistema.ACCESO_CONCEDIDO
-
+                buffer = ""
+                tiempo_limite = None
+                led_permiso.off()
+                sleep(0.05)
+                continue
             else:
-                print("Comando de voz incorrecto")
-                encender_led_rojo(hw)
-                tiempo_led = time()
+                print("No se detectaron dos palmadas válidas")
 
-                registrar_fallo(auth_state)
+        # -------- Contraseña --------
+        buffer, correcta = comprobar_contrasena(
+            buffer,
+            fsr_punto,
+            fsr_linea,
+            UMBRAL_FSR_VOLTIOS,
+            CODIGO_CORRECTO
+        )
 
-                if debe_activar_alarma(auth_state, cf.MAX_FALLOS, cf.VENTANA_FALLOS_SEG):
-                    print("Demasiados fallos, alarma activada")
-                    activar_alarma(hw)
-                    estado = EstadoSistema.ALARMA
-                else:
-                    estado = EstadoSistema.ACCESO_DENEGADO
+        if correcta is True:
+            print("Código correcto, abriendo puerta")
+            fallos = reiniciar_fallos()
+            alarma_activa = False
+            acceso_autorizado = True
 
-        elif estado == EstadoSistema.ACCESO_CONCEDIDO:
-            pass
+            abrir()
+            tiempo_apertura = time()
 
-        elif estado == EstadoSistema.ACCESO_DENEGADO:
-            if not presencia_detectada(hw):
-                resetear_password(auth_state)
-                estado = EstadoSistema.ESPERANDO_USUARIO
+            buffer = ""
+            tiempo_limite = None
+            led_permiso.off()
 
-        elif estado == EstadoSistema.ALARMA:
-            # La alarma queda activa
-            pass
+        elif correcta is False:
+            fallos = registrar_fallo(fallos, MAX_FALLOS)
+            print(f"Código incorrecto. Fallos: {fallos}")
+            parpadear_led(led_permiso)
 
-        sleep(cf.TICK)
+            if fallos >= MAX_FALLOS:
+                print("Sistema bloqueado")
+                alarma_activa = True
+                tiempo_bloqueo = ahora + TIEMPO_BLOQUEO
+                buffer = ""
+                tiempo_limite = None
+                led_permiso.off()
 
+    else:
+        led_permiso.off()
+        buffer = ""
 
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("Programa detenido por el usuario")
+    # -------------------------
+    # CIERRE AUTOMÁTICO
+    # -------------------------
+    if acceso_autorizado and tiempo_apertura is not None:
+        if ahora - tiempo_apertura >= TIEMPO_PUERTA_ABIERTA:
+            cerrar()
+            tiempo_apertura = None
+            acceso_autorizado = False
+            print("Puerta cerrada")
+
+    # -------------------------
+    # CONTROL FINAL DEL BUZZER
+    # -------------------------
+    if alarma_activa:
+        activar_buzzer()
+    else:
+        apagar_buzzer()
+
+    sleep(0.05)
