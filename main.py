@@ -2,7 +2,7 @@ from time import sleep, time
 from gpiozero import MCP3008, LED, PWMOutputDevice
 
 from puerta import abrir, cerrar
-from contraseña import comprobar_contrasena
+from contrasena import comprobar_contrasena
 from seguridad import ventana_activa, registrar_fallo, sistema_bloqueado, reiniciar_fallos, parpadear_led
 from palmadas import detectar_dos_palmadas
 
